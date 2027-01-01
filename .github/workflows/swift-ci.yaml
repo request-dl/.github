@@ -88,6 +88,50 @@ on:
         required: false
         type: number
 
+      # ── Lint ────────────────────────────────────────────────
+      enable-lint:
+        description: 'Lint – Run SwiftLint, with the rules of the calling repository'
+        default: false
+        required: false
+        type: boolean
+      lint-config:
+        default: '.swiftlint.yml'
+        required: false
+        type: string
+      swiftlint-version:
+        default: '0.65.1'
+        required: false
+        type: string
+      swiftlint-checksum:
+        description: 'SHA-256 of swiftlint_linux_amd64.zip for swiftlint-version'
+        default: 'caeed6f4a679c35539ffaf124f6c4ab4a8416917f7d8796279dc52b74026059d'
+        required: false
+        type: string
+      lint-timeout-minutes:
+        description: 'Timeout (minutes) for Lint'
+        default: 5
+        required: false
+        type: number
+
+      # ── DocC ────────────────────────────────────────────────
+      enable-docc:
+        description: >-
+          DocC – Validate every Sources/<Module>/<Module>.docc catalog, building the
+          package-name scheme
+        default: false
+        required: false
+        type: boolean
+      ci-scripts-ref:
+        description: 'Ref of request-dl/.github the CI scripts are read from'
+        default: 'main'
+        required: false
+        type: string
+      docc-timeout-minutes:
+        description: 'Timeout (minutes) for DocC'
+        default: 30
+        required: false
+        type: number
+
       # ── Step 3: Breaking Changes ────────────────────────────
       enable-breaking-changes:
         description: 'Step 3 – Check API breaking changes'
@@ -446,6 +490,8 @@ concurrency:
 #       │
 #       ▼
 #  format-check
+#       ├──► lint (SwiftLint, Linux)
+#       ├──► docc (Apple)
 #       │
 #       ▼
 #  breaking-changes
@@ -571,6 +617,88 @@ jobs:
             swift format lint --strict --recursive "${{ inputs.format-path }}"
           fi
           echo "✅ Formatting check passed"
+
+  # ── LINT ────────────────────────────────────────────────────
+  # Lint and DocC gate nothing, so a documentation failure never hides the test results.
+  lint:
+    name: "🧹 Lint"
+    needs: [header-validation, format-check]
+    if: |
+      !cancelled() &&
+      inputs.enable-lint &&
+      (needs.header-validation.result == 'success' || needs.header-validation.result == 'skipped') &&
+      (needs.format-check.result == 'success' || needs.format-check.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.lint-timeout-minutes }}
+    steps:
+      - name: ⬇️ Get Sources
+        uses: actions/checkout@v7.0.1
+
+      - name: 🧹 SwiftLint
+        env:
+          VERSION: ${{ inputs.swiftlint-version }}
+          CHECKSUM: ${{ inputs.swiftlint-checksum }}
+          CONFIG: ${{ inputs.lint-config }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/swiftlint"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/swiftlint.zip" \
+            "https://github.com/realm/SwiftLint/releases/download/$VERSION/swiftlint_linux_amd64.zip"
+          echo "$CHECKSUM  $dir/swiftlint.zip" | sha256sum --check
+          unzip -q "$dir/swiftlint.zip" -d "$dir"
+          # The static binary needs no Swift toolchain; it skips only rules that use SourceKit.
+          bin="$dir/swiftlint-static"
+          [ -x "$bin" ] || bin="$dir/swiftlint"
+          "$bin" lint --strict --config "$CONFIG" --reporter github-actions-logging
+
+  # ── DOCC ────────────────────────────────────────────────────
+  docc:
+    name: "📚 DocC"
+    needs: [header-validation, format-check]
+    if: |
+      !cancelled() &&
+      inputs.enable-docc &&
+      (needs.header-validation.result == 'success' || needs.header-validation.result == 'skipped') &&
+      (needs.format-check.result == 'success' || needs.format-check.result == 'skipped')
+    runs-on: ${{ inputs.platform }}
+    timeout-minutes: ${{ inputs.docc-timeout-minutes }}
+    steps:
+      - name: ⬇️ Get Sources
+        uses: actions/checkout@v7.0.1
+
+      - name: ⬇️ Get CI Scripts
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: request-dl/.github
+          ref: ${{ inputs.ci-scripts-ref }}
+          path: .ci
+          sparse-checkout: .github/scripts
+
+      - name: ☑️ Xcode Select
+        run: sudo xcode-select -switch /Applications/Xcode_${{ inputs.xcode-version }}.app
+
+      - name: 📦 Cache SwiftPM Dependencies
+        uses: actions/cache@v6.1.0
+        with:
+          path: .swiftpm-cache
+          key: macOS-clonedSourcePackages-${{ hashFiles('**/Package*.swift') }}
+          restore-keys: |
+            macOS-clonedSourcePackages-
+
+      - name: 📚 Validate DocC
+        env:
+          SCHEME: ${{ inputs.package-name }}
+          CLONED_PACKAGES_DIR: .swiftpm-cache
+        run: .ci/.github/scripts/validate_docc.sh
+
+      - name: 📤 Upload DocC Logs
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: docc-logs
+          path: artifacts/docc/*.log
+          retention-days: 7
 
   # ── STEP 3 ──────────────────────────────────────────────────
   breaking-changes:

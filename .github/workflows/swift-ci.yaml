@@ -127,6 +127,16 @@ on:
         default: false
         required: false
         type: boolean
+      apple-tests-max-parallel:
+        description: >-
+          How many legs of apple-tests-matrix run at the same time. A leg
+          that has not been released yet does not ask for a runner, so it is
+          not cancelled with "not acquired by Runner of type hosted" while
+          the other legs run. A higher number finishes sooner when there are
+          runners to spare. Must be at least 1.
+        default: 3
+        required: false
+        type: number
       apple-tests-max-parallelization-width:
         description: >-
           Caps how many Swift Testing tests run concurrently within a single
@@ -651,6 +661,7 @@ jobs:
       (needs.breaking-changes.result == 'success' || needs.breaking-changes.result == 'skipped')
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.apple-tests-max-parallel }}
       matrix:
         # An empty `include` is an error when the workflow is expanded, even
         # when the job's `if` skips it, so an empty list becomes one

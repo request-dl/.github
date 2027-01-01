@@ -62,7 +62,8 @@ def main():
 
     root = json.loads(root_path.read_text(encoding="utf-8"))
     for section in root.get("topicSections", []):
-        if not section.get("generated"):
+        # DocC always lists the extended modules by itself.
+        if not section.get("generated") or section.get("title") == "Extended Modules":
             continue
         for ref in section.get("identifiers", []):
             title = root.get("references", {}).get(ref, {}).get("title", ref)

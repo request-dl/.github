@@ -1,0 +1,364 @@
+name: Kotlin CI
+
+on:
+  workflow_call:
+    inputs:
+      # ── Common ──────────────────────────────────────────────
+      name:
+        description: 'Package name (repository/directory identifier)'
+        required: true
+        type: string
+      java-version:
+        description: 'JDK version for compilation and tests'
+        default: '21'
+        required: false
+        type: string
+      java-distribution:
+        description: 'JDK distribution, as taken by actions/setup-java'
+        default: 'temurin'
+        required: false
+        type: string
+      checks-platform:
+        description: >-
+          Runner label for Step 1 – Header Validation, Step 2 – Format and
+          Step 3 – Build.
+        default: 'ubuntu-latest'
+        required: false
+        type: string
+      debug:
+        description: 'Verbose CI logs (`--info --stacktrace` on the Gradle steps)'
+        default: false
+        required: false
+        type: boolean
+
+      # ── Step 1: Header Validation ───────────────────────────
+      enable-header-validation:
+        description: 'Step 1 – Validate license header in *.kt files'
+        default: false
+        required: false
+        type: boolean
+      header-paths:
+        description: 'JSON array of paths to scan for *.kt files'
+        default: '["."]'
+        required: false
+        type: string
+      header-template:
+        description: 'Expected header block; each line is matched against the first lines of every *.kt file'
+        default: ''
+        required: false
+        type: string
+      header-use-regex:
+        description: 'Treat each line of header-template as an extended regular expression instead of literal text'
+        default: false
+        required: false
+        type: boolean
+      header-validation-timeout-minutes:
+        description: 'Timeout (minutes) for Step 1 – Header Validation'
+        default: 5
+        required: false
+        type: number
+
+      # ── Step 2: Format ──────────────────────────────────────
+      enable-format:
+        description: 'Step 2 – Validate Kotlin format with ktlint (configured by .editorconfig)'
+        default: true
+        required: false
+        type: boolean
+      format-patterns:
+        description: 'Space-separated glob patterns passed to ktlint'
+        default: '**/*.kt **/*.kts !**/build/**'
+        required: false
+        type: string
+      ktlint-version:
+        description: 'ktlint release to run. Change ktlint-checksum together with it.'
+        default: '2.0.0'
+        required: false
+        type: string
+      ktlint-checksum:
+        description: 'SHA-256 of the `ktlint` asset of ktlint-version'
+        default: '863fb449dff3d682a28eef9d00efec86e7da80228a413a11d235eda7472478e5'
+        required: false
+        type: string
+      format-timeout-minutes:
+        description: 'Timeout (minutes) for Step 2 – Format'
+        default: 10
+        required: false
+        type: number
+
+      # ── Step 3: Build ───────────────────────────────────────
+      enable-build:
+        description: 'Step 3 – Compile and package every module, without running tests'
+        default: true
+        required: false
+        type: boolean
+      build-tasks:
+        description: 'Space-separated Gradle tasks of Step 3'
+        default: 'assemble'
+        required: false
+        type: string
+      build-timeout-minutes:
+        description: 'Timeout (minutes) for Step 3 – Build'
+        default: 20
+        required: false
+        type: number
+
+      # ── Step 4: Tests ───────────────────────────────────────
+      enable-tests:
+        description: 'Step 4 – Run the tests'
+        default: true
+        required: false
+        type: boolean
+      tests-matrix:
+        description: >-
+          JSON array of the Step 4 legs. Each entry takes `platform` (the
+          runner label) and `name`, and optionally `args` (extra Gradle
+          arguments), `java-version` (defaults to the java-version input) and
+          `timeout` (minutes, defaults to tests-timeout-minutes).
+        default: '[{"platform":"ubuntu-latest","name":"Linux"}]'
+        required: false
+        type: string
+      test-tasks:
+        description: 'Space-separated Gradle tasks of Step 4'
+        default: 'check'
+        required: false
+        type: string
+      tests-timeout-minutes:
+        description: 'Timeout (minutes) for each Step 4 Tests matrix leg'
+        default: 20
+        required: false
+        type: number
+
+# The jobs only read the repository: checkout, the cache and the artifact
+# actions use their own runtime token. A caller can narrow this further,
+# never widen it.
+permissions:
+  contents: read
+
+# Cancel any in-progress or queued run for the same repo + ref when a new
+# run is triggered. A `push` is the exception: it is a merge into a
+# long-lived branch, and every merge deserves its own verdict.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+# ═══════════════════════════════════════════════════════════════
+#  HIERARQUIA
+#
+#  header-validation
+#       │
+#       ▼
+#  format-check
+#       │
+#       ▼
+#     build
+#       │
+#       ▼
+#  tests (matrix)
+# ═══════════════════════════════════════════════════════════════
+
+jobs:
+  # ── STEP 1 ──────────────────────────────────────────────────
+  header-validation:
+    name: "🪪 Header"
+    if: inputs.enable-header-validation
+    runs-on: ${{ inputs.checks-platform }}
+    timeout-minutes: ${{ inputs.header-validation-timeout-minutes }}
+    steps:
+      - name: ⬇️ Get Sources
+        uses: actions/checkout@v7.0.1
+
+      - name: 🪪 Check License Header
+        env:
+          HEADER_TEMPLATE: ${{ inputs.header-template }}
+          HEADER_USE_REGEX: ${{ inputs.header-use-regex }}
+          HEADER_PATHS: ${{ inputs.header-paths }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$HEADER_TEMPLATE" ]; then
+            echo "❌ enable-header-validation is true but header-template is empty"
+            exit 1
+          fi
+
+          header_lines=()
+          while IFS= read -r line || [ -n "$line" ]; do
+            header_lines+=("$line")
+          done < <(printf '%s' "$HEADER_TEMPLATE")
+          line_count=${#header_lines[@]}
+
+          echo "=== Expected header (${line_count} line(s), regex=${HEADER_USE_REGEX}) ==="
+          printf '%s\n' "${header_lines[@]}"
+          echo "==="
+
+          header_paths=()
+          while IFS= read -r path; do
+            header_paths+=("$path")
+          done < <(printf '%s' "$HEADER_PATHS" | jq -r '.[]')
+          echo "=== Scanning paths: ${header_paths[*]} ==="
+
+          failures=0
+          while IFS= read -r -d '' file; do
+            file_lines=()
+            while IFS= read -r line || [ -n "$line" ]; do
+              file_lines+=("$line")
+              if [ "${#file_lines[@]}" -ge "$line_count" ]; then
+                break
+              fi
+            done < "$file"
+
+            ok=true
+            for i in "${!header_lines[@]}"; do
+              expected="${header_lines[$i]}"
+              actual="${file_lines[$i]:-}"
+              if [ "$HEADER_USE_REGEX" == "true" ]; then
+                if ! [[ "$actual" =~ ^${expected}$ ]]; then
+                  ok=false
+                  break
+                fi
+              elif [ "$actual" != "$expected" ]; then
+                ok=false
+                break
+              fi
+            done
+
+            if [ "$ok" = false ]; then
+              echo "❌ $file"
+              failures=$((failures + 1))
+            fi
+          done < <(find "${header_paths[@]}" -type f -name '*.kt' -not -path '*/build/*' -not -path '*/.git/*' -print0)
+
+          if [ "$failures" -gt 0 ]; then
+            echo ""
+            echo "💥 $failures file(s) with missing or invalid license header"
+            exit 1
+          fi
+
+          echo "✅ All Kotlin files have a valid license header"
+
+  # ── STEP 2 ──────────────────────────────────────────────────
+  format-check:
+    name: "🎨 Format"
+    needs: header-validation
+    if: |
+      !cancelled() &&
+      inputs.enable-format &&
+      (needs.header-validation.result == 'success' || needs.header-validation.result == 'skipped')
+    runs-on: ${{ inputs.checks-platform }}
+    timeout-minutes: ${{ inputs.format-timeout-minutes }}
+    steps:
+      - name: ☑️ Java Select
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: ${{ inputs.java-distribution }}
+          java-version: ${{ inputs.java-version }}
+
+      - name: ⬇️ Get Sources
+        uses: actions/checkout@v7.0.1
+
+      - name: 🎨 Check Formatting
+        env:
+          KTLINT_VERSION: ${{ inputs.ktlint-version }}
+          KTLINT_CHECKSUM: ${{ inputs.ktlint-checksum }}
+          FORMAT_PATTERNS: ${{ inputs.format-patterns }}
+        run: |
+          set -euo pipefail
+
+          ktlint="$RUNNER_TEMP/ktlint"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$ktlint" \
+            "https://github.com/ktlint/ktlint/releases/download/${KTLINT_VERSION}/ktlint"
+          echo "${KTLINT_CHECKSUM}  ${ktlint}" | sha256sum --check
+
+          # ktlint expands the globs itself, so the shell must not.
+          read -r -a patterns <<< "$FORMAT_PATTERNS"
+          echo "=== Running ktlint ${KTLINT_VERSION} ==="
+          java -jar "$ktlint" --relative "${patterns[@]}"
+          echo "✅ Formatting check passed"
+
+  # ── STEP 3 ──────────────────────────────────────────────────
+  build:
+    name: "🛠️ Build"
+    needs: [header-validation, format-check]
+    if: |
+      !cancelled() &&
+      inputs.enable-build &&
+      (needs.header-validation.result == 'success' || needs.header-validation.result == 'skipped') &&
+      (needs.format-check.result == 'success' || needs.format-check.result == 'skipped')
+    runs-on: ${{ inputs.checks-platform }}
+    timeout-minutes: ${{ inputs.build-timeout-minutes }}
+    steps:
+      - name: ☑️ Java Select
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: ${{ inputs.java-distribution }}
+          java-version: ${{ inputs.java-version }}
+
+      - name: ⬇️ Get Sources
+        uses: actions/checkout@v7.0.1
+
+      # Also checks the checksum of the Gradle wrapper jar. The `basic` cache
+      # is the open-source one: the default is a commercial library.
+      - name: 🐘 Setup Gradle
+        uses: gradle/actions/setup-gradle@v6.5.0
+        with:
+          cache-provider: basic
+
+      - name: 🛠️ Build
+        env:
+          GRADLE_TASKS: ${{ inputs.build-tasks }}
+          GRADLE_DEBUG: ${{ inputs.debug && '--info --stacktrace' || '' }}
+        run: |
+          read -r -a tasks <<< "$GRADLE_TASKS $GRADLE_DEBUG"
+          ./gradlew "${tasks[@]}"
+
+  # ── STEP 4 ──────────────────────────────────────────────────
+  tests:
+    name: "🔧 ${{ matrix.name }}"
+    needs: [header-validation, format-check, build]
+    if: |
+      !cancelled() &&
+      inputs.enable-tests &&
+      fromJSON(inputs.tests-matrix)[0] != null &&
+      (needs.header-validation.result == 'success' || needs.header-validation.result == 'skipped') &&
+      (needs.format-check.result == 'success' || needs.format-check.result == 'skipped') &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        # An empty list must not break the expansion of a job that is
+        # skipped anyway.
+        include: ${{ fromJSON(fromJSON(inputs.tests-matrix)[0] == null && '[{"name":"none","platform":"none"}]' || inputs.tests-matrix) }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: ${{ matrix.timeout || inputs.tests-timeout-minutes }}
+    steps:
+      - name: ☑️ Java Select
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: ${{ inputs.java-distribution }}
+          java-version: ${{ matrix.java-version || inputs.java-version }}
+
+      - name: ⬇️ Get Sources
+        uses: actions/checkout@v7.0.1
+
+      - name: 🐘 Setup Gradle
+        uses: gradle/actions/setup-gradle@v6.5.0
+        with:
+          cache-provider: basic
+
+      - name: ⚒️ Test Package
+        # bash on every OS: the script below is not PowerShell.
+        shell: bash
+        env:
+          GRADLE_TASKS: ${{ inputs.test-tasks }}
+          TEST_ARGS: ${{ matrix.args }}
+          GRADLE_DEBUG: ${{ inputs.debug && '--info --stacktrace' || '' }}
+        run: |
+          read -r -a tasks <<< "$GRADLE_TASKS $TEST_ARGS $GRADLE_DEBUG"
+          ./gradlew "${tasks[@]}"
+
+      - name: 📤 Upload Test Reports
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: test-reports-${{ matrix.name }}
+          path: '**/build/reports/tests/'

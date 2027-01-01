@@ -27,6 +27,14 @@ on:
         default: 'xcode-27'
         required: false
         type: string
+      checks-platform:
+        description: >-
+          Runner label for Step 1 – Header Validation and Step 2 – Format. They
+          need no Apple SDK, and every later job waits for them, so they do not
+          run on `platform`.
+        default: 'ubuntu-latest'
+        required: false
+        type: string
       debug:
         description: 'Verbose CI logs (bypasses `xcbeautify` entirely so raw xcodebuild output is kept)'
         default: false
@@ -448,7 +456,7 @@ jobs:
   header-validation:
     name: "🪪 Header"
     if: inputs.enable-header-validation
-    runs-on: ${{ inputs.platform }}
+    runs-on: ${{ inputs.checks-platform }}
     timeout-minutes: ${{ inputs.header-validation-timeout-minutes }}
     steps:
       - name: ⬇️ Get Sources
@@ -530,7 +538,7 @@ jobs:
       !cancelled() &&
       inputs.enable-format &&
       (needs.header-validation.result == 'success' || needs.header-validation.result == 'skipped')
-    runs-on: ${{ inputs.platform }}
+    runs-on: ${{ inputs.checks-platform }}
     timeout-minutes: ${{ inputs.format-timeout-minutes }}
     steps:
       - name: ☑️ Swift Select

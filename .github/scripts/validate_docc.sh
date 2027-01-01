@@ -29,7 +29,7 @@ for catalog in "${CATALOGS[@]}"; do
     exit 1
   fi
   mkdir -p "$OUT/graphs/$module"
-  SETTINGS+=("DOCC_FLAGS_$module=-emit-symbol-graph -emit-symbol-graph-dir $OUT/graphs/$module -symbol-graph-minimum-access-level public -D DOCC_RUN_$RUN_ID")
+  SETTINGS+=("DOCC_FLAGS_$module=-emit-symbol-graph -emit-symbol-graph-dir $OUT/graphs/$module -symbol-graph-minimum-access-level public -emit-extension-block-symbols -D DOCC_RUN_$RUN_ID")
 done
 
 CLONES=()
@@ -49,6 +49,9 @@ FAILED=0
 for catalog in "${CATALOGS[@]}"; do
   module="$(basename "$catalog" .docc)"
   archive="$OUT/$module.doccarchive"
+  if grep -rq '@_exported import' "Sources/$module"; then
+    python3 "$SCRIPTS/filter_symbol_graphs.py" "$OUT/graphs/$module" "$module" || exit 1
+  fi
   if ! xcrun docc convert "$catalog" \
     --additional-symbol-graph-dir "$OUT/graphs/$module" \
     --fallback-display-name "$module" \

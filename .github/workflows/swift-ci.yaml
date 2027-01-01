@@ -678,8 +678,9 @@ jobs:
       - name: ☑️ Xcode Select
         run: sudo xcode-select -switch /Applications/Xcode_${{ inputs.xcode-version }}.app
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: .swiftpm-cache
           key: macOS-clonedSourcePackages-${{ hashFiles('**/Package*.swift') }}
@@ -691,6 +692,17 @@ jobs:
           SCHEME: ${{ inputs.package-name }}
           CLONED_PACKAGES_DIR: .swiftpm-cache
         run: .ci/.github/scripts/validate_docc.sh
+
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache, as in the Apple tests.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .swiftpm-cache
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
 
       - name: 📤 Upload DocC Logs
         if: failure()

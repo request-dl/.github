@@ -192,10 +192,10 @@ on:
           actions/cache. The cache lives in .xcbuild/CompilationCache.noindex.
           It is restored for every leg, and saved only by a push to the
           default branch, so pull requests read it and never write it. The key is
-          the Xcode version, the leg's `name` and the hash of the Package*.swift
-          files, with the same key without the hash as a fallback: the
-          dependencies, which are most of the compilation, hit until a
-          Package.swift changes, and the package's own code hits for the files
+          the Xcode version and build number, the leg's `name` and the hash of the
+          root Package*.swift and Package.resolved, with the same key without the
+          hash as a fallback: the dependencies, which are most of the compilation,
+          hit until one of them changes, and the package's own code hits for the files
           that have not changed since the cache was saved. The first run that
           fills the cache is slower, measured at about a third on macOS (135 s
           without the cache, 185 s filling it, 29 s with an identical cache).
@@ -604,8 +604,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: |
             ~/.cache/org.swift.swiftpm
@@ -648,6 +649,21 @@ jobs:
           echo "Checking breaking changes against $latest_tag"
           swift package diagnose-api-breaking-changes "$latest_tag"
 
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache. A cache saved by a pull
+        # request is visible to that pull request alone and uses up the
+        # repository's 10 GB.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cache/org.swift.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+
   # ── STEP 4A ─────────────────────────────────────────────────
   apple-tests:
     name: "🍎 ${{ matrix.name }}"
@@ -688,8 +704,9 @@ jobs:
       - name: 🕰️ Mark Job Start Time
         run: date -v-2M '+%Y-%m-%d %H:%M:%S' > /tmp/apple-tests-start-time.txt
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           # xcodebuild clones package dependencies into DerivedData by
           # default (private per-job, per-destination). Pointing it at a
@@ -700,15 +717,40 @@ jobs:
           restore-keys: |
             macOS-clonedSourcePackages-
 
+      # The key below needs the resolved dependency versions, and the packages
+      # do not commit Package.resolved, so it is generated here.
+      - name: 🔗 Resolve Package Dependencies
+        if: env.COMPILE_CACHE == 'true'
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -scheme "${{ inputs.package-name }}" \
+            -derivedDataPath .xcbuild \
+            -clonedSourcePackagesDirPath .swiftpm-cache
+
+      # The Xcode build number, not only the version asked for: the runner
+      # image can replace an Xcode under the same version, and the entry saved
+      # by the old one would keep being an exact hit that misses everything.
+      - name: 🔑 Compilation Cache Key
+        id: compile-cache-key
+        if: env.COMPILE_CACHE == 'true'
+        env:
+          XCODE_VERSION: ${{ inputs.xcode-version }}
+          LEG_NAME: ${{ matrix.name }}
+        run: |
+          BUILD="$(xcodebuild -version | awk '/Build version/ { print $3 }')"
+          echo "prefix=compilecache-${XCODE_VERSION}-${BUILD}-${LEG_NAME}-" >> "$GITHUB_OUTPUT"
+
       - name: 🗄️ Restore Compilation Cache
         id: compile-cache
         if: env.COMPILE_CACHE == 'true'
         uses: actions/cache/restore@v6.1.0
         with:
           path: .xcbuild/CompilationCache.noindex
-          key: compilecache-${{ inputs.xcode-version }}-${{ matrix.name }}-${{ hashFiles('**/Package*.swift') }}
+          # Root manifests only: `**` would also hash the manifests of the
+          # checkouts under .swiftpm-cache.
+          key: ${{ steps.compile-cache-key.outputs.prefix }}${{ hashFiles('Package*.swift', 'Package.resolved') }}
           restore-keys: |
-            compilecache-${{ inputs.xcode-version }}-${{ matrix.name }}-
+            ${{ steps.compile-cache-key.outputs.prefix }}
 
       - name: ⚒️ Build Package
         env:
@@ -717,6 +759,10 @@ jobs:
           COMPILE_CACHE_ARGS: ${{ env.COMPILE_CACHE == 'true' && 'COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES' || '' }}
         run: |
           set -o pipefail
+
+          if [ "$COMPILE_CACHE" = "true" ]; then
+            du -sk .xcbuild/CompilationCache.noindex 2>/dev/null | cut -f1 > /tmp/compile-cache-size.txt || true
+          fi
 
           # The cache settings, split into an array (empty when it is off).
           read -r -a CACHE_ARGS <<< "$COMPILE_CACHE_ARGS"
@@ -779,7 +825,12 @@ jobs:
 
       - name: 📊 Compilation Cache Summary
         if: env.COMPILE_CACHE == 'true'
+        env:
+          MATCHED_KEY: ${{ steps.compile-cache.outputs.cache-matched-key }}
         run: |
+          BEFORE="$(cat /tmp/compile-cache-size.txt 2>/dev/null || true)"
+          AFTER="$(du -sk .xcbuild/CompilationCache.noindex 2>/dev/null | cut -f1 || true)"
+          SIZE="$(( ${BEFORE:-0} / 1024 )) MB before the build, $(( ${AFTER:-0} / 1024 )) MB after"
           HITS="$(grep -c 'Cache hit' /tmp/xcodebuild-build.log 2>/dev/null || true)"
           MISSES="$(grep -c 'Cache miss' /tmp/xcodebuild-build.log 2>/dev/null || true)"
           RESTORED="${{ steps.compile-cache.outputs.cache-hit == 'true' && 'exact key' || (steps.compile-cache.outputs.cache-matched-key && 'fallback key' || 'no cache') }}"
@@ -787,6 +838,7 @@ jobs:
           {
             echo "### Compilation cache: ${{ matrix.name }}"
             echo "Restored from: ${RESTORED}. Hits: ${HITS:-0}. Misses: ${MISSES:-0}."
+            echo "Restored key: ${MATCHED_KEY:-none}. Size: ${SIZE}."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 💾 Save Compilation Cache
@@ -799,7 +851,7 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: .xcbuild/CompilationCache.noindex
-          key: compilecache-${{ inputs.xcode-version }}-${{ matrix.name }}-${{ hashFiles('**/Package*.swift') }}
+          key: ${{ steps.compile-cache.outputs.cache-primary-key }}
 
       - name: 📸 Snapshot Existing Crash Reports
         if: inputs.apple-tests-crash-watch-enabled
@@ -1381,6 +1433,19 @@ jobs:
           name: apple-${{ matrix.name }}
           path: coverage-artifacts/
 
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache. A cache saved by a pull
+        # request is visible to that pull request alone and uses up the
+        # repository's 10 GB.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .swiftpm-cache
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+
   # ── STEP 4A-2: Apple build only ──────────────────────────────
   apple-build-only:
     name: "🛠️ ${{ matrix.name }}"
@@ -1410,8 +1475,9 @@ jobs:
       - name: ☑️ Xcode Select
         run: sudo xcode-select -switch /Applications/Xcode_${{ inputs.xcode-version }}.app
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: .swiftpm-cache
           key: macOS-clonedSourcePackages-${{ hashFiles('**/Package*.swift') }}
@@ -1448,6 +1514,19 @@ jobs:
               -clonedSourcePackagesDirPath .swiftpm-cache \
               CODE_SIGNING_ALLOWED=NO "${EXTRA_ARGS[@]}" 2>&1 | xcbeautify --quiet --renderer github-actions
           fi
+
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache. A cache saved by a pull
+        # request is visible to that pull request alone and uses up the
+        # repository's 10 GB.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .swiftpm-cache
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
 
   # ── STEP 4B ─────────────────────────────────────────────────
   third-party-tests:
@@ -1487,8 +1566,9 @@ jobs:
       - name: ⬇️ Get Sources
         uses: actions/checkout@v7.0.1
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: |
             ~/.cache/org.swift.swiftpm
@@ -1584,6 +1664,21 @@ jobs:
           name: third-party-${{ matrix.name }}
           path: coverage-artifacts/
 
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache. A cache saved by a pull
+        # request is visible to that pull request alone and uses up the
+        # repository's 10 GB.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cache/org.swift.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+
   # ── STEP 4C: Linkage Test (FoundationEssentials) ───────────
   linkage-test:
     name: "🔗 Linkage Test (FoundationEssentials)"
@@ -1605,8 +1700,9 @@ jobs:
         with:
           swift-version: ${{ inputs.swift-version }}
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: |
             ~/.cache/org.swift.swiftpm
@@ -1694,6 +1790,21 @@ jobs:
             echo 'The package correctly uses FoundationEssentials'
           fi
 
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache. A cache saved by a pull
+        # request is visible to that pull request alone and uses up the
+        # repository's 10 GB.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cache/org.swift.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+
   # ── STEP 4D: Android Build ──────────────────────────────────
   android-build:
     name: "🤖 Android"
@@ -1715,8 +1826,9 @@ jobs:
       - name: ⬇️ Get Sources
         uses: actions/checkout@v7.0.1
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: |
             ~/.cache/org.swift.swiftpm
@@ -1761,6 +1873,21 @@ jobs:
       - name: 🤖 Cross-compile for Android
         run: swift build --swift-sdk "${{ inputs.android-swift-sdk }}" --static-swift-stdlib
 
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache. A cache saved by a pull
+        # request is visible to that pull request alone and uses up the
+        # repository's 10 GB.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cache/org.swift.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+
   # ── STEP 4E: Release Builds ─────────────────────────────────
   release-builds:
     name: "🚀 Release (Swift ${{ matrix.swift-version }})"
@@ -1789,8 +1916,9 @@ jobs:
       - name: ⬇️ Get Sources
         uses: actions/checkout@v7.0.1
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: |
             ~/.cache/org.swift.swiftpm
@@ -1811,6 +1939,21 @@ jobs:
           # scoped by --product/--target across SwiftPM versions. Forcing
           # testability on sidesteps that entirely.
           swift build -c release -Xswiftc -enable-testing
+
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache. A cache saved by a pull
+        # request is visible to that pull request alone and uses up the
+        # repository's 10 GB.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cache/org.swift.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
 
   # ── STEP 4F: Static SDK ─────────────────────────────────────
   static-sdk:
@@ -1833,8 +1976,9 @@ jobs:
       - name: ⬇️ Get Sources
         uses: actions/checkout@v7.0.1
 
-      - name: 📦 Cache SwiftPM Dependencies
-        uses: actions/cache@v6.1.0
+      - name: 📦 Restore SwiftPM Dependencies
+        id: spm-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: |
             ~/.cache/org.swift.swiftpm
@@ -1852,6 +1996,21 @@ jobs:
 
       - name: 📦 Build Package (Static SDK)
         run: swift build --swift-sdk x86_64-swift-linux-musl -Xswiftc -enable-testing
+
+      - name: 💾 Save SwiftPM Dependencies
+        # Only the default branch writes the cache. A cache saved by a pull
+        # request is visible to that pull request alone and uses up the
+        # repository's 10 GB.
+        if: >-
+          success() &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cache/org.swift.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
 
   # ── STEP 5 ──────────────────────────────────────────────────
   coverage-upload:
